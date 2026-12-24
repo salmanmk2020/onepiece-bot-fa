@@ -31,7 +31,7 @@ def env_int(name, default):
 
 
 MAX_POSTS = max(1, env_int("MAX_POSTS", 1))
-CHARACTERS_PER_DAY = max(1, min(10, env_int("CHARACTERS_PER_DAY", 4)))
+CHARACTERS_PER_DAY = max(1, min(10, env_int("CHARACTERS_PER_DAY", 6)))
 REQUIRE_IMAGE = True
 FALLBACK_NO_IMAGE = True
 SEEN_FILE = os.environ.get("SEEN_FILE", "seen.json")
