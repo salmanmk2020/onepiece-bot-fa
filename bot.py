@@ -31,6 +31,7 @@ def env_int(name, default):
 
 
 MAX_POSTS = max(1, env_int("MAX_POSTS", 1))
+CHARACTERS_PER_DAY = max(1, min(10, env_int("CHARACTERS_PER_DAY", 4)))
 REQUIRE_IMAGE = True
 FALLBACK_NO_IMAGE = True
 SEEN_FILE = os.environ.get("SEEN_FILE", "seen.json")
@@ -565,23 +566,29 @@ def character_hashtag(name):
 
 
 def character_item(now, seen):
-    """هر روز یک شخصیت با عکس و معرفی کوتاه فارسی"""
+    """هر روز چند شخصیت با عکس و کپشن کوتاه فارسی"""
     key = "char:%s" % now.strftime("%Y-%m-%d")
     if key in seen:
         return None
-    char_id, fa_name, en_name, role, quote = CHARACTERS[
-        now.date().toordinal() % len(CHARACTERS)]
-    img, site = ani_character_image(char_id)
-    if not img:
+    count = min(CHARACTERS_PER_DAY, len(CHARACTERS))
+    start = (now.date().toordinal() * count) % len(CHARACTERS)
+    chosen = [CHARACTERS[(start + i) % len(CHARACTERS)] for i in range(count)]
+    picked = []
+    for char_id, fa_name, en_name, role, quote in chosen:
+        img, site = ani_character_image(char_id)
+        if img:
+            picked.append((fa_name, role, img))
+    if not picked:
         return None
-    text = (
-        "🏴‍☠️ <b>شخصیت امروز</b>\n\n"
-        "<b>" + esc(fa_name) + "</b> · <i>" + esc(en_name) + "</i>\n\n"
-        "<blockquote>" + esc(role) + "\n"
-        "💬 «" + esc(quote) + "»</blockquote>"
-        + post_footer(character_hashtag(fa_name) + " #وان_پیس")
-    )
-    return {"text": text, "prio": 1, "image": img, "keys": [key]}
+    lines = ["🏴‍☠️ <b>شخصیت‌های امروز وان‌پیس</b>", ""]
+    tags = []
+    for fa_name, role, _ in picked:
+        lines.append("• <b>" + esc(fa_name) + "</b> — " + esc(role))
+        tags.append(character_hashtag(fa_name))
+    text = ("\n".join(lines)
+            + post_footer(" ".join(tags) + " #OnePiece #وان‌پیس"))
+    return {"text": text, "prio": 1, "image": picked[0][2],
+            "photos": [p[2] for p in picked], "keys": [key]}
 
 
 def telegram_api(method, payload, attempts=3):
@@ -622,6 +629,20 @@ def send(it, img):
     if len(text) > TG_LIMIT_TEXT:
         print("متن بلندتر از حد مجاز تلگرام است؛ ارسال نشد")
         return False
+    photos = [p for p in (it.get("photos") or []) if p]
+    if len(photos) >= 2 and len(text) <= TG_LIMIT_CAPTION:
+        media = []
+        for i, photo in enumerate(photos[:10]):
+            entry = {"type": "photo", "media": photo}
+            if i == 0:
+                entry["caption"] = text
+                entry["parse_mode"] = "HTML"
+                if it.get("spoiler"):
+                    entry["has_spoiler"] = True
+            media.append(entry)
+        if telegram_api("sendMediaGroup", {
+                "chat_id": CHANNEL, "media": json.dumps(media)}):
+            return True
     if img and len(text) <= TG_LIMIT_CAPTION:
         if telegram_api("sendPhoto", {
                 "chat_id": CHANNEL, "photo": img,

@@ -37,6 +37,7 @@ jobs:
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
           GEMINI_MODEL: ${{ secrets.GEMINI_MODEL }}
           CHANNEL_USERNAME: ${{ secrets.CHANNEL_USERNAME }}
+          CHARACTERS_PER_DAY: ${{ secrets.CHARACTERS_PER_DAY }}
         run: python bot.py
 
       - name: Save seen.json

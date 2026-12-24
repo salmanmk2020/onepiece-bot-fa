@@ -155,6 +155,29 @@ class BuildAndSendTests(unittest.TestCase):
             self.assertFalse(bot.send(item, None))
         api.assert_not_called()
 
+    def test_album_uses_send_media_group(self):
+        item = {"text": "caption",
+                "photos": ["https://img.example/1.jpg", "https://img.example/2.jpg"],
+                "spoiler": False}
+        with mock.patch.object(bot, "telegram_api", return_value=True) as api:
+            self.assertTrue(bot.send(item, item["photos"][0]))
+        self.assertEqual(api.call_args.args[0], "sendMediaGroup")
+        media = json.loads(api.call_args.args[1]["media"])
+        self.assertEqual(len(media), 2)
+        self.assertEqual(media[0]["type"], "photo")
+        self.assertEqual(media[0]["caption"], "caption")
+        self.assertEqual(media[0]["parse_mode"], "HTML")
+        self.assertNotIn("caption", media[1])
+
+    def test_album_falls_back_to_cover_photo(self):
+        item = {"text": "caption",
+                "photos": ["https://img.example/1.jpg", "https://img.example/2.jpg"],
+                "spoiler": False}
+        with mock.patch.object(bot, "telegram_api", side_effect=[False, True]) as api:
+            self.assertTrue(bot.send(item, item["photos"][0]))
+        self.assertEqual([c.args[0] for c in api.call_args_list],
+                         ["sendMediaGroup", "sendPhoto"])
+
     def test_footer_contains_clickable_channel_username(self):
         with mock.patch.object(bot, "CHANNEL", "@op_test"), \
                 mock.patch.object(bot, "CHANNEL_USERNAME", ""):
@@ -182,24 +205,28 @@ class CharacterTests(unittest.TestCase):
         self.assertEqual(bot.character_hashtag("مانکی دی. لوفی"), "#مانکی_دی_لوفی")
         self.assertEqual(bot.character_hashtag("بون کلی (بن‌سام)"), "#بون_کلی_بن_سام")
 
-    def test_character_item_builds_styled_post_and_respects_seen(self):
+    def test_character_item_builds_multi_photo_post_and_respects_seen(self):
         now = datetime(2026, 12, 24, 8, 0, tzinfo=ZoneInfo("Asia/Tehran"))
         key = "char:2026-12-24"
-        _, fa_name, _, _, _ = bot.CHARACTERS[
-            now.date().toordinal() % len(bot.CHARACTERS)]
+        count = min(bot.CHARACTERS_PER_DAY, len(bot.CHARACTERS))
+        start = (now.date().toordinal() * count) % len(bot.CHARACTERS)
+        names = [bot.CHARACTERS[(start + i) % len(bot.CHARACTERS)][1]
+                 for i in range(count)]
+        images = [("https://img.example/%d.png" % i, "https://anilist.co/character/%d" % i)
+                  for i in range(1, count + 1)]
         with mock.patch.object(bot, "CHANNEL", "@op_test"), \
                 mock.patch.object(bot, "CHANNEL_USERNAME", ""), \
-                mock.patch.object(bot, "ani_character_image",
-                                  return_value=("https://img.example/c.png",
-                                                "https://anilist.co/character/40")):
+                mock.patch.object(bot, "ani_character_image", side_effect=images):
             item = bot.character_item(now, set())
             self.assertIsNotNone(item)
             self.assertEqual(item["keys"], [key])
-            self.assertEqual(item["image"], "https://img.example/c.png")
+            self.assertEqual(len(item["photos"]), count)
+            self.assertEqual(item["image"], "https://img.example/1.png")
             self.assertLessEqual(len(item["text"]), bot.TG_LIMIT_CAPTION)
             self.assertIn("🏴‍☠️", item["text"])
-            self.assertIn("شخصیت امروز", item["text"])
-            self.assertIn(bot.character_hashtag(fa_name), item["text"])
+            self.assertIn("شخصیت‌های امروز", item["text"])
+            for name in names:
+                self.assertIn(bot.character_hashtag(name), item["text"])
             self.assertIn("@op_test", item["text"])
             self.assertIsNone(bot.character_item(now, {key}))
 
