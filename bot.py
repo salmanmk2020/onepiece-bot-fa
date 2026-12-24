@@ -1,40 +1,80 @@
-import feedparser, requests, json, os, re, time, calendar, html
+import calendar
+import html
+import json
+import os
+import re
+import time
 from datetime import datetime
 from difflib import SequenceMatcher
+from urllib.parse import parse_qs, urljoin, urlparse
 from zoneinfo import ZoneInfo
-from urllib.parse import urlparse, parse_qs
+
+import feedparser
+import requests
 from bs4 import BeautifulSoup
 from deep_translator import GoogleTranslator, MyMemoryTranslator
 
-TOKEN = os.environ["BOT_TOKEN"]
-CHANNEL = os.environ["CHANNEL_ID"]
+TOKEN = os.environ.get("BOT_TOKEN", "")
+CHANNEL = os.environ.get("CHANNEL_ID", "")
+CHANNEL_USERNAME = os.environ.get("CHANNEL_USERNAME", "").strip()
 GEMINI_KEY = os.environ.get("GEMINI_API_KEY", "")
 GEMINI_MODEL = os.environ.get("GEMINI_MODEL") or "gemini-flash-latest"
 GEMINI_MODELS = list(dict.fromkeys([GEMINI_MODEL, "gemini-flash-lite-latest"]))
-REQUIRE_GEMINI = True
-GEMINI_FAILED = False
-MAX_POSTS = 1
+REQUIRE_GEMINI = os.environ.get("REQUIRE_GEMINI", "1").lower() not in ("0", "false", "no")
+
+
+def env_int(name, default):
+    try:
+        return int(os.environ.get(name, default) or default)
+    except (TypeError, ValueError):
+        return default
+
+
+MAX_POSTS = max(1, env_int("MAX_POSTS", 1))
 REQUIRE_IMAGE = True
 FALLBACK_NO_IMAGE = True
-SEEN_FILE = "seen.json"
+SEEN_FILE = os.environ.get("SEEN_FILE", "seen.json")
+TG_LIMIT_CAPTION = 1024
+TG_LIMIT_TEXT = 4096
+GEMINI_FAILED = False
+
 HEADERS = {"User-Agent": "Mozilla/5.0 (compatible; OnePieceNewsBot/1.0)"}
 
 BING = "https://www.bing.com/news/search?format=rss&setlang=en-US&q="
 GN = "https://news.google.com/rss/search?hl=en-US&gl=US&ceid=US:en&q="
 FEEDS = [
-    (BING + "%22One+Piece%22+manga+chapter", True, None),
-    (BING + "%22One+Piece%22+anime+episode", True, None),
-    (BING + "%22One+Piece%22+spoilers+leaks", True, None),
-    (BING + "%22One+Piece%22+official+visual+illustration", True, None),
-    (BING + "%22One+Piece%22+volume+release", True, None),
-    ("https://animecorner.me/?s=one+piece&feed=rss2", True, None),
-    ("https://www.animenewsnetwork.com/all/rss.xml", True, None),
-    ("https://myanimelist.net/rss/news.xml", True, None),
-    (GN + "%22One+Piece%22+chapter+when:7d", True, None),
-    (GN + "%22One+Piece%22+episode+when:7d", True, None),
+    # Bing News
+    BING + "%22One+Piece%22+manga+chapter",
+    BING + "%22One+Piece%22+anime+episode",
+    BING + "%22One+Piece%22+spoilers+leaks",
+    BING + "%22One+Piece%22+official+visual+illustration",
+    BING + "%22One+Piece%22+volume+release",
+    BING + "%22One+Piece%22+movie",
+    # سایت‌های خبری مستقیم (دارای تصویر و متن مقاله)
+    "https://www.dexerto.com/anime/feed/",
+    "https://www.animehunch.com/feed/",
+    "https://www.otakukart.com/feed/",
+    "https://www.cbr.com/feed/",
+    "https://screenrant.com/feed/",
+    "https://comicbook.com/feed/",
+    "https://fandomwire.com/feed/",
+    "https://gamerant.com/feed/",
+    "https://siliconera.com/feed/",
+    "https://www.comingsoon.net/feed",
+    "https://animecorner.me/feed/",
+    "https://www.animenewsnetwork.com/all/rss.xml",
+    "https://www.animenewsnetwork.com/interest/rss.xml",
+    "https://myanimelist.net/rss/news.xml",
+    # Google News
+    GN + "%22One+Piece%22+chapter+when:7d",
+    GN + "%22One+Piece%22+episode+when:7d",
+    GN + "%22One+Piece%22+site:cbr.com+when:7d",
+    GN + "%22One+Piece%22+site:comicbook.com+when:7d",
+    GN + "%22One+Piece%22+site:screenrant.com+when:7d",
+    GN + "%22One+Piece%22+site:fandomwire.com+when:7d",
 ]
 
-BLOCK = ["live action", "live-action", "netflix", "cosplay", "giveaway",
+BLOCK = ["live action", "netflix", "cosplay", "giveaway",
          "deals", "on sale", "amazon", "funko", "top 10", "top 5",
          "best anime", "anime like", "ranked", "quiz", "meme"]
 
@@ -54,6 +94,51 @@ BDAYS = {
     (9, 2): ["بوآ هنکاک"], (10, 6): ["ترافالگار لا"],
     (11, 11): ["رورونوآ زورو"], (12, 24): ["چاپر"], (12, 31): ["گل دی. راجر"],
 }
+
+# (AniList character id, نام فارسی, نام انگلیسی, نقش, جمله معروف)
+CHARACTERS = [
+    (40, "مانکی دی. لوفی", "Monkey D. Luffy", "کاپیتان دزدان دریایی کلاه‌حصیری", "من می‌خوام پادشاه دزدان دریایی بشم!"),
+    (62, "رورونوآ زورو", "Roronoa Zoro", "شمشیرزن اول کلاه‌حصیری‌ها", "هیچ‌وقت پشتم رو به دشمن نمی‌کنم."),
+    (723, "نامی", "Nami", "ناوبر کلاه‌حصیری‌ها", "نقشه‌ی کامل دنیا رو می‌کشم."),
+    (724, "اوسوپ", "Usopp", "تک‌تیرانداز کلاه‌حصیری‌ها", "من یه جنگجوی شجاع دریایم!"),
+    (305, "سنجی", "Sanji", "آشپز کلاه‌حصیری‌ها", "دست‌هام برای پختنه، نه برای جنگیدن!"),
+    (309, "تونی تونی چاپر", "Tony Tony Chopper", "پزشک کلاه‌حصیری‌ها", "هر بیماری‌ای رو درمان می‌کنم!"),
+    (61, "نیکو رابین", "Nico Robin", "باستان‌شناس کلاه‌حصیری‌ها", "زنده موندن به‌خودی‌خود گناه نیست."),
+    (64, "فرانکی", "Franky", "کشتی‌ساز کلاه‌حصیری‌ها", "سوووپر!"),
+    (5627, "بروک", "Brook", "موسیقی‌دان کلاه‌حصیری‌ها", "یوهوهوهو! روح من هنوز شاده!"),
+    (18938, "جینبی", "Jinbe", "سکان‌دار کلاه‌حصیری‌ها", "من به عهدم با کاپیتانم وفادارم."),
+    (727, "شنکس", "Shanks", "از چهار امپراتور دریا", "هرکسی که دوستش داری رو نجات بده."),
+    (3331, "مارشال دی. تیچ (ریش‌سیاه)", "Marshall D. Teach", "از چهار امپراتور دریا", "رویای آدم‌ها هرگز نمی‌میره!"),
+    (2751, "ادوارد نیوگیت (ریش‌سفید)", "Edward Newgate", "امپراتور اسبق دریا", "وان‌پیس واقعاً وجود داره!"),
+    (2072, "پورتگاز دی. ایس", "Portgas D. Ace", "فرمانده ستاد دوم ریش‌سفید", "من از زندگی کردن پشیمون نیستم."),
+    (32893, "سابو", "Sabo", "فرمانده ستاد دوم ارتش انقلابی", "من آزادی رو انتخاب می‌کنم."),
+    (13767, "ترافالگار لا", "Trafalgar Law", "کاپیتان هارت پایتس", "من جراح مرگم."),
+    (16342, "بوآ هنکاک", "Boa Hancock", "ملکه‌ی آمازون‌لیلی", "زیبایی من یه گناهه."),
+    (2064, "دراکول میهاوک", "Dracule Mihawk", "بهترین شمشیرزن جهان", "من تا بیدار شدن دوباره‌ات منتظرت نمی‌مونم."),
+    (2749, "کروکودایل", "Crocodile", "رئیس اسبق باروک ورکس", "من به هیچ‌کس اعتماد نمی‌کنم."),
+    (2754, "دانکیشوت دو فلامینگو", "Donquixote Doflamingo", "عضو اسبق شیشیبوکای دریا", "عدالت فقط مال برنده‌هاست!"),
+    (2752, "آئوکیجی (کوزان)", "Kuzan", "دریاسالار اسبق نیروی دریایی", "عدالت من به آدم‌ها بستگی داره."),
+    (22687, "آکائینو (ساکازوکی)", "Sakazuki", "دریاسالار نیروی دریایی", "عدالت مطلق!"),
+    (21093, "کیزارو (بورسالینو)", "Borsalino", "دریاسالار نیروی دریایی", "سرعت نور!"),
+    (8064, "مانکی دی. گارپ", "Monkey D. Garp", "قهرمان نیروی دریایی", "شجاعت یعنی برای عدالت بجنگی."),
+    (4883, "گل دی. راجر", "Gol D. Roger", "پادشاه اسبق دزدان دریایی", "ثروتم رو می‌ذارم؛ می‌تونی پیداش کنی؟"),
+    (17142, "سیلورز ریلی", "Silvers Rayleigh", "دست راست پادشاه دزدان دریایی", "من فقط یه پیرمرد بازنشسته‌ام."),
+    (4884, "مانکی دی. دراگون", "Monkey D. Dragon", "رهبر ارتش انقلابی", "برای آزادی دنیا می‌جنگیم!"),
+    (726, "نفرتیتی ویوی", "Nefertari Vivi", "ملکه‌ی آلباستا", "آلباستا کشور من و شما دوستان من هستید."),
+    (176840, "یاماتو", "Yamato", "آزادی‌خواه سرزمین وانو", "من مثل اُدن زندگی می‌کنم!"),
+    (46109, "کایدو", "Kaido", "امپراتور اسبق دریا", "قوی‌ترین موجود جهان!"),
+    (54495, "شارلوت لین‌لین (بیگ مام)", "Charlotte Linlin", "امپراتور اسبق دریا", "زندگی شیرینه!"),
+    (124077, "شارلوت کاتاکوری", "Charlotte Katakuri", "فرمانده شیرینی‌پزهای بیگ مام", "من از آینده هم جلوتر می‌بینم."),
+    (14989, "یوستاس کید", "Eustass Kid", "کاپیتان کید پایتس", "من تا آخرین نفس می‌جنگم."),
+    (18827, "کیلر", "Killer", "دست راست یوستاس کید", "برای کاپیتانم می‌جنگم!"),
+    (4875, "بون کلی (بن‌سام)", "Bentham", "اوکاما‌ی وفادار", "دوستان بین راه‌ها می‌مونن!"),
+    (1541, "انل", "Enel", "خدای اسبق اسکای‌پیا", "من خدای این سرزمینم!"),
+    (5677, "راب لوچی", "Rob Lucci", "مأمور سی‌پول‌اگرنت ۹", "ضعیف‌ها جایی توی عدالت من ندارن."),
+    (40273, "شیراهوشی", "Shirahoshi", "پرنسس جزیره ماهی‌مردها", "صدای مردمم رو به دنیا می‌رسونم!"),
+    (725, "باگی", "Buggy", "کاپیتان باگی پایتس", "من یه نابغه‌ام!"),
+    (126179, "کاروت", "Carrot", "جنگجوی مینک‌ها", "من هم می‌خوام دریا رو ببینم!"),
+    (149797, "کوزوکی اودن", "Kozuki Oden", "دایمیوی اسبق وانو", "می‌خوام دنیا رو تغییر بدم!"),
+]
 
 # لیست اسم‌های ثابت برای ترجمه؛ هر اسمی دیدی غلط ترجمه شد اینجا اضافه کن
 GLOSSARY = {
@@ -79,19 +164,28 @@ FIX = {
     "وان پیس": "وان‌پیس",
 }
 
+DIVIDER = "━━━━━━━━━━━━━━━"
+ONE_PIECE_RE = re.compile(r"(?<![a-z0-9])one\s?piece(?![a-z0-9])")
+
 google = GoogleTranslator(source="auto", target="fa")
 mymemory = MyMemoryTranslator(source="en-GB", target="fa-IR")
+
+_fa_cache = {}
+_page_cache = {}
 
 
 def full_sentences(text, limit=400):
     """متن رو تا آخرین جمله‌ی کامل نگه می‌داره؛ تکه‌ی ناقص و ... حذف می‌شه"""
-    text = (text or "").strip()
-    cut = len(text) > limit
-    text = text[:limit]
+    raw = (text or "").strip()
+    if not raw:
+        return ""
+    too_long = len(raw) > limit
+    text = raw[:limit]
     if text.endswith(("...", "…")):
-        text = re.sub(r"\s*[.…]+$", "", text)
-        cut = True
-    if not cut:
+        text = re.sub(r"\s*[.…]+$", "", text).rstrip()
+        if not too_long:
+            return text
+    if not too_long:
         return text
     ends = [m.end() for m in re.finditer(r"[.!?؟](?=\s|$)", text)]
     return text[:ends[-1]].strip() if ends else ""
@@ -100,13 +194,16 @@ def full_sentences(text, limit=400):
 def fa(text):
     if not text:
         return ""
+    key = text[:900]
+    if key in _fa_cache:
+        return _fa_cache[key]
     time.sleep(1.2)
     out = None
     try:
-        out = google.translate(text[:900])
+        out = google.translate(key)
     except Exception as ex:
         print("GOOGLE TRANSLATE ERROR", str(ex)[:120])
-    if not out or out.strip() == text.strip():
+    if not out or out.strip() == key.strip():
         try:
             out = mymemory.translate(text[:450])
         except Exception as ex:
@@ -114,6 +211,7 @@ def fa(text):
     out = out or text
     for a, b in FIX.items():
         out = out.replace(a, b)
+    _fa_cache[key] = out
     return out
 
 
@@ -177,26 +275,41 @@ def gemini_fa(title, excerpt, article):
     return m.group(1).strip(), full_sentences((m.group(2) or "").strip(), 600)
 
 
+def fetch_soup(url):
+    """دریافت صفحه با کش تا هر لینک فقط یک بار دانلود بشه"""
+    if not url or not url.startswith(("http://", "https://")):
+        return None
+    if url in _page_cache:
+        return _page_cache[url]
+    soup = None
+    try:
+        r = requests.get(url, headers=HEADERS, timeout=10)
+        if r.ok:
+            soup = BeautifulSoup(r.text, "html.parser")
+    except Exception:
+        pass
+    _page_cache[url] = soup
+    return soup
+
+
 def article_text(e):
     if "news.google.com" in e.link:
         return ""
-    try:
-        r = requests.get(e.link, headers=HEADERS, timeout=10)
-        soup = BeautifulSoup(r.text, "html.parser")
-        parts = []
-        d = (soup.find("meta", property="og:description")
-             or soup.find("meta", attrs={"name": "description"}))
-        if d and d.get("content"):
-            parts.append(d["content"].strip())
-        for p in soup.find_all("p"):
-            t = p.get_text(" ", strip=True)
-            if len(t) > 80:
-                parts.append(t)
-            if sum(len(x) for x in parts) > 1800:
-                break
-        return " ".join(parts)[:2000]
-    except Exception:
+    soup = fetch_soup(e.link)
+    if soup is None:
         return ""
+    parts = []
+    d = (soup.find("meta", property="og:description")
+         or soup.find("meta", attrs={"name": "description"}))
+    if d and d.get("content"):
+        parts.append(d["content"].strip())
+    for p in soup.find_all("p"):
+        t = p.get_text(" ", strip=True)
+        if len(t) > 80:
+            parts.append(t)
+        if sum(len(x) for x in parts) > 1800:
+            break
+    return " ".join(parts)[:2000]
 
 
 def esc(s):
@@ -207,10 +320,30 @@ def clean(h):
     return BeautifulSoup(h or "", "html.parser").get_text(" ", strip=True)
 
 
+def norm_text(s):
+    """یکسان‌سازی خط تیره و فاصله‌ها برای تطبیق کلمات"""
+    return re.sub(r"[-_/]+", " ", (s or "").lower())
+
+
+def contains_word(text, words):
+    """تطبیق کلمه/عبارت کامل تا مثلاً arc با search یا march اشتباه نشه"""
+    for word in words:
+        pattern = r"(?<![a-z0-9])" + r"\s+".join(re.escape(p) for p in word.split()) + r"s?(?![a-z0-9])"
+        if re.search(pattern, text):
+            return True
+    return False
+
+
+def is_relevant(title, summary):
+    if ONE_PIECE_RE.search(title):
+        return True
+    return len(ONE_PIECE_RE.findall(summary)) >= 2
+
+
 def categorize(title):
-    t = title.lower()
+    t = norm_text(title)
     for i, (words, label, sp) in enumerate(CATS):
-        if any(w in t for w in words):
+        if contains_word(t, words):
             return label, sp, (7 if sp else i + 2)
     return "📰 خبر", False, 6
 
@@ -242,6 +375,9 @@ def real_link(link):
 def load(url):
     try:
         r = requests.get(url, headers=HEADERS, timeout=20)
+        if not r.ok:
+            print("FEED HTTP", r.status_code, url[:70])
+            return []
         entries = feedparser.parse(r.content).entries
         for e in entries:
             if e.get("link"):
@@ -253,36 +389,70 @@ def load(url):
         return []
 
 
+def clean_image_url(url, base=None):
+    if not url:
+        return None
+    url = html.unescape(str(url).strip())
+    if base:
+        url = urljoin(base, url)
+    return url if url.startswith(("http://", "https://")) else None
+
+
 def get_image(e):
     for key in ("media_content", "media_thumbnail"):
-        if e.get(key):
-            return e[key][0].get("url")
+        for item in e.get(key) or []:
+            u = clean_image_url(item.get("url"))
+            if u:
+                return u
     for enc in e.get("enclosures", []):
         if enc.get("type", "").startswith("image"):
-            return enc.get("href")
-    m = re.search(r'<img[^>]+src="([^"]+)"', e.get("summary", ""))
-    if m:
-        return m.group(1)
+            u = clean_image_url(enc.get("href") or enc.get("url"))
+            if u:
+                return u
+    summary_soup = BeautifulSoup(e.get("summary", "") or "", "html.parser")
+    img = summary_soup.find("img")
+    if img:
+        u = clean_image_url(img.get("src"), e.link)
+        if u:
+            return u
     if "news.google.com" not in e.link:
-        try:
-            r = requests.get(e.link, headers=HEADERS, timeout=10)
-            tag = BeautifulSoup(r.text, "html.parser").find("meta", property="og:image")
-            if tag and tag.get("content"):
-                return tag["content"]
-        except Exception:
-            pass
-    return e.get("news_image")
+        soup = fetch_soup(e.link)
+        if soup:
+            for attrs in ({"property": "og:image"}, {"name": "twitter:image"}):
+                tag = soup.find("meta", attrs=attrs)
+                if tag and tag.get("content"):
+                    u = clean_image_url(tag["content"], e.link)
+                    if u:
+                        return u
+    return clean_image_url(e.get("news_image"))
 
 
 def source_label(e):
     return urlparse(e.link).netloc.replace("www.", "")
 
 
-def news_item(e, force):
+def channel_link():
+    """لینک یا شناسه‌ی کانال برای فوتر پست‌ها"""
+    username = CHANNEL_USERNAME or (CHANNEL if CHANNEL.startswith("@") else "")
+    if username:
+        username = username.lstrip("@")
+        return '<a href="https://t.me/%s">@%s</a>' % (username, esc(username))
+    if CHANNEL:
+        return "<code>%s</code>" % esc(CHANNEL)
+    return ""
+
+
+def post_footer(hashtags="#OnePiece #وان_پیس"):
+    footer = "\n\n" + hashtags + "\n\n" + DIVIDER
+    link = channel_link()
+    if link:
+        footer += "\n📣 کانال: " + link
+    return footer
+
+
+def news_item(e):
     title = e.title.strip()
     label, spoiler, prio = categorize(title)
-    if force == "spoiler":
-        label, spoiler, prio = CATS[0][1], True, 7
     summary = clean(e.get("summary", ""))[:1000]
     if "news.google.com" in e.link or summary.lower().startswith(title.lower()[:30]):
         summary = ""
@@ -312,25 +482,35 @@ def build_text(it):
         title_fa = fa(it["title"])
         summ_fa = full_sentences(fa(excerpt), 600) if excerpt else ""
     if it["spoiler"]:
-        t = "<tg-spoiler>" + esc(title_fa) + "</tg-spoiler>"
+        title_html = "<tg-spoiler><b>" + esc(title_fa) + "</b></tg-spoiler>"
     else:
-        t = "<b>" + esc(title_fa) + "</b>"
-    text = it["label"] + "\n\n" + t + "\n"
-    if summ_fa:
-        if it["spoiler"]:
-            text += "\n<tg-spoiler>" + esc(summ_fa) + "</tg-spoiler>\n"
-        else:
-            text += "\n" + esc(summ_fa) + "\n"
-    text += ('\n🔗 <a href="' + html.escape(e.link) + '">' + esc(source_label(e)) + "</a>"
-             + "\n\n#OnePiece #وان_پیس")
+        title_html = "<b>" + esc(title_fa) + "</b>"
+    link_html = '🔗 منبع: <a href="' + html.escape(e.link) + '">' + esc(source_label(e)) + "</a>"
+    footer = post_footer()
+
+    def render(summ):
+        text = it["label"] + "\n\n" + title_html
+        if summ:
+            if it["spoiler"]:
+                text += "\n\n<blockquote><tg-spoiler>" + esc(summ) + "</tg-spoiler></blockquote>"
+            else:
+                text += "\n\n<blockquote>" + esc(summ) + "</blockquote>"
+        return text + "\n\n" + link_html + footer
+
+    text = render(summ_fa)
+    if len(text) > TG_LIMIT_CAPTION and summ_fa:
+        budget = len(summ_fa) - (len(text) - TG_LIMIT_CAPTION) - 10
+        trimmed = full_sentences(summ_fa, budget) if budget > 0 else ""
+        text = render(trimmed)
     return text
 
 
 def birthday_items(now):
     out = []
+    footer = post_footer("#تولد_شخصیت #OnePiece #وان_پیس")
     for n in BDAYS.get((now.month, now.day), []):
         out.append({
-            "text": "🎂 امروز تولد <b>" + n + "</b> است!\n\n#تولد_شخصیت #OnePiece #وان_پیس",
+            "text": "🎉 <b>تولد امروز</b>\n\n🎂 امروز تولد <b>" + esc(n) + "</b> است!" + footer,
             "prio": 0,
             "keys": ["bday:%d:%d-%d:%s" % (now.year, now.month, now.day, n)],
         })
@@ -342,14 +522,18 @@ def episode_item():
          "{ episode airingAt media { coverImage { extraLarge } } } } }")
     try:
         r = requests.post("https://graphql.anilist.co", json={"query": q}, timeout=15)
+        r.raise_for_status()
         s = r.json()["data"]["Page"]["airingSchedules"][0]
         print("ANILIST آخرین قسمت:", s["episode"])
         if time.time() - s["airingAt"] > 3 * 86400:
             return None
         ep = s["episode"]
+        text = ("📺 <b>قسمت جدید انیمه وان‌پیس</b>\n\n"
+                "✅ قسمت <b>%d</b> منتشر شد!\n\n"
+                '🔗 <a href="https://anilist.co/anime/21">مشاهده در AniList</a>' % ep
+                + post_footer())
         return {
-            "text": "📺 قسمت <b>%d</b> انیمه وان‌پیس پخش شد!\n\n"
-                    '🔗 <a href="https://anilist.co/anime/21">AniList</a>\n\n#OnePiece #وان_پیس' % ep,
+            "text": text,
             "prio": 1,
             "image": s["media"]["coverImage"]["extraLarge"],
             "keys": ["ep:%d" % ep],
@@ -359,6 +543,74 @@ def episode_item():
         return None
 
 
+def ani_character_image(char_id):
+    q = "query ($id: Int) { Character(id: $id) { image { large } siteUrl } }"
+    try:
+        r = requests.post("https://graphql.anilist.co",
+                          json={"query": q, "variables": {"id": char_id}}, timeout=15)
+        r.raise_for_status()
+        node = r.json()["data"]["Character"]
+        img = clean_image_url(node["image"]["large"])
+        if img:
+            return img, node.get("siteUrl") or "https://anilist.co/character/%d" % char_id
+    except Exception as ex:
+        print("ANILIST CHARACTER ERROR", char_id, ex)
+    return None, None
+
+
+def character_hashtag(name):
+    tag = re.sub(r"[^\w\u0600-\u06FF\u200c\s-]", "", name or "")
+    tag = re.sub(r"[\u200c\s-]+", "_", tag).strip("_")
+    return "#" + tag
+
+
+def character_item(now, seen):
+    """هر روز یک شخصیت با عکس و معرفی کوتاه فارسی"""
+    key = "char:%s" % now.strftime("%Y-%m-%d")
+    if key in seen:
+        return None
+    char_id, fa_name, en_name, role, quote = CHARACTERS[
+        now.date().toordinal() % len(CHARACTERS)]
+    img, site = ani_character_image(char_id)
+    if not img:
+        return None
+    text = (
+        "🏴‍☠️ <b>شخصیت امروز</b>\n\n"
+        "<b>" + esc(fa_name) + "</b> · <i>" + esc(en_name) + "</i>\n\n"
+        "<blockquote>" + esc(role) + "\n"
+        "💬 «" + esc(quote) + "»</blockquote>"
+        + post_footer(character_hashtag(fa_name) + " #وان_پیس")
+    )
+    return {"text": text, "prio": 1, "image": img, "keys": [key]}
+
+
+def telegram_api(method, payload, attempts=3):
+    base = "https://api.telegram.org/bot" + TOKEN
+    for attempt in range(attempts):
+        try:
+            r = requests.post(base + "/" + method, timeout=30, data=payload)
+        except Exception as ex:
+            print("TELEGRAM ERROR", method, str(ex)[:150])
+            time.sleep(3 * (attempt + 1))
+            continue
+        print("TELEGRAM", method, r.status_code, r.text[:200])
+        if r.ok:
+            return True
+        if r.status_code == 429:
+            wait = 5 * (attempt + 1)
+            try:
+                wait = int(r.json()["parameters"]["retry_after"])
+            except Exception:
+                pass
+            time.sleep(min(wait, 60))
+            continue
+        if r.status_code >= 500:
+            time.sleep(3 * (attempt + 1))
+            continue
+        return False
+    return False
+
+
 def send(it, img):
     if it.get("raw"):
         text = build_text(it)
@@ -366,87 +618,117 @@ def send(it, img):
             return False
         it["text"] = text
         it["raw"] = False
-    base = "https://api.telegram.org/bot" + TOKEN
-    if img:
-        r = requests.post(base + "/sendPhoto", timeout=30, data={
-            "chat_id": CHANNEL, "photo": img,
-            "caption": it["text"], "parse_mode": "HTML",
-            "has_spoiler": "true" if it.get("spoiler") else "false"})
-        print("TELEGRAM photo:", r.status_code, r.text[:200])
-        if r.ok:
+    text = it["text"]
+    if len(text) > TG_LIMIT_TEXT:
+        print("متن بلندتر از حد مجاز تلگرام است؛ ارسال نشد")
+        return False
+    if img and len(text) <= TG_LIMIT_CAPTION:
+        if telegram_api("sendPhoto", {
+                "chat_id": CHANNEL, "photo": img,
+                "caption": text, "parse_mode": "HTML",
+                "has_spoiler": "true" if it.get("spoiler") else "false"}):
             return True
-    r = requests.post(base + "/sendMessage", timeout=30, data={
-        "chat_id": CHANNEL, "text": it["text"], "parse_mode": "HTML",
+    return telegram_api("sendMessage", {
+        "chat_id": CHANNEL, "text": text, "parse_mode": "HTML",
         "link_preview_options": json.dumps({"is_disabled": True})})
-    print("TELEGRAM text:", r.status_code, r.text[:200])
-    return r.ok
 
 
-seen = set(json.load(open(SEEN_FILE))) if os.path.exists(SEEN_FILE) else set()
-now = datetime.now(ZoneInfo("Asia/Tehran"))
-items = birthday_items(now)
-ep = episode_item()
-if ep:
-    items.append(ep)
+def load_seen(path):
+    if not os.path.exists(path):
+        return set()
+    try:
+        with open(path, encoding="utf-8") as f:
+            data = json.load(f)
+        if isinstance(data, list):
+            return {str(x) for x in data}
+        print("SEEN FILE FORMAT?")
+    except Exception as ex:
+        print("SEEN LOAD ERROR", ex)
+    return set()
 
-queued = set()
-pool = [s for s in seen if s.startswith("t:")]
-for url, need_kw, force in FEEDS:
-    entries = load(url)
-    st = {"irrelevant": 0, "blocked_or_old": 0, "dup_or_seen": 0, "ok": 0}
-    for e in entries:
-        if not e.get("title") or not e.get("link"):
+
+def save_seen(path, seen):
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(sorted(seen), f, ensure_ascii=False)
+    os.replace(tmp, path)
+
+
+def main():
+    if not TOKEN or not CHANNEL:
+        raise SystemExit("BOT_TOKEN و CHANNEL_ID باید تنظیم شده باشند")
+
+    seen = load_seen(SEEN_FILE)
+    now = datetime.now(ZoneInfo("Asia/Tehran"))
+    items = birthday_items(now)
+    ep = episode_item()
+    if ep:
+        items.append(ep)
+    char = character_item(now, seen)
+    if char:
+        items.append(char)
+
+    queued = set()
+    pool = [s for s in seen if s.startswith("t:")]
+    for url in FEEDS:
+        entries = load(url)
+        st = {"irrelevant": 0, "blocked_or_old": 0, "dup_or_seen": 0, "ok": 0}
+        for e in entries:
+            if not e.get("title") or not e.get("link"):
+                continue
+            tl = norm_text(e.title)
+            summ = norm_text(clean(e.get("summary", "")))
+            if not is_relevant(tl, summ):
+                st["irrelevant"] += 1
+                continue
+            if contains_word(tl, BLOCK) or not fresh(e):
+                st["blocked_or_old"] += 1
+                continue
+            it = news_item(e)
+            if any(k in seen or k in queued for k in it["keys"]) or is_dup(it["keys"][1], pool):
+                st["dup_or_seen"] += 1
+                continue
+            queued.update(it["keys"])
+            pool.append(it["keys"][1])
+            items.append(it)
+            st["ok"] += 1
+        print("STAT", url[:50], st)
+
+    items = [i for i in items if not any(k in seen for k in i["keys"])]
+    items.sort(key=lambda x: x["prio"])
+    print("تعداد خبر آماده:", len(items))
+
+    posted = 0
+    noimg = []
+    for it in items[:15]:
+        if posted >= MAX_POSTS:
+            break
+        img = it.get("image") or (get_image(it["e"]) if it.get("e") else None)
+        if REQUIRE_IMAGE and not img and it["prio"] >= 2:
+            noimg.append(it)
+            print("بدون عکس:", it["keys"][0][:80])
             continue
-        tl = e.title.lower()
-        summ = clean(e.get("summary", "")).lower()
-        relevant = (re.search(r"one\s?piece", tl)
-                    or len(re.findall(r"one\s?piece", summ)) >= 2)
-        if not relevant:
-            st["irrelevant"] += 1
-            continue
-        if any(b in tl for b in BLOCK) or not fresh(e):
-            st["blocked_or_old"] += 1
-            continue
-        it = news_item(e, force)
-        if any(k in seen or k in queued for k in it["keys"]) or is_dup(it["keys"][1], pool):
-            st["dup_or_seen"] += 1
-            continue
-        queued.update(it["keys"])
-        pool.append(it["keys"][1])
-        items.append(it)
-        st["ok"] += 1
-    print("STAT", url[:50], st)
-
-items = [i for i in items if not any(k in seen for k in i["keys"])]
-items.sort(key=lambda x: x["prio"])
-print("تعداد خبر آماده:", len(items))
-
-posted = 0
-noimg = []
-for it in items[:15]:
-    if posted >= MAX_POSTS:
-        break
-    img = it.get("image") or (get_image(it["e"]) if it.get("e") else None)
-    if REQUIRE_IMAGE and not img and it["prio"] >= 2:
-        noimg.append(it)
-        print("بدون عکس:", it["keys"][0][:80])
-        continue
-    if send(it, img):
-        seen.update(it["keys"])
-        posted += 1
-    elif GEMINI_FAILED:
-        break
-
-if posted == 0 and FALLBACK_NO_IMAGE and not GEMINI_FAILED:
-    for it in noimg:
-        if it["spoiler"]:
-            continue
-        if send(it, None):
+        if send(it, img):
             seen.update(it["keys"])
             posted += 1
         elif GEMINI_FAILED:
             break
-        if posted >= MAX_POSTS:
-            break
 
-json.dump(list(seen), open(SEEN_FILE, "w"))
+    if posted == 0 and FALLBACK_NO_IMAGE and not GEMINI_FAILED:
+        for it in noimg:
+            if it["spoiler"]:
+                continue
+            if send(it, None):
+                seen.update(it["keys"])
+                posted += 1
+            elif GEMINI_FAILED:
+                break
+            if posted >= MAX_POSTS:
+                break
+
+    save_seen(SEEN_FILE, seen)
+    print("تعداد پست ارسال‌شده:", posted)
+
+
+if __name__ == "__main__":
+    main()
