@@ -205,34 +205,81 @@ class CharacterTests(unittest.TestCase):
         self.assertEqual(bot.character_hashtag("مانکی دی. لوفی"), "#مانکی_دی_لوفی")
         self.assertEqual(bot.character_hashtag("بون کلی (بن‌سام)"), "#بون_کلی_بن_سام")
 
-    def test_character_item_builds_multi_photo_post_and_respects_seen(self):
+    def test_pinterest_image_urls_filters_and_dedupes(self):
+        pins = [
+            {"type": "pin", "images": {
+                "736x": {"url": "https://i.pinimg.com/736x/aa/bb/111.jpg"},
+                "orig": {"url": "https://i.pinimg.com/originals/aa/bb/111.jpg"}}},
+            {"type": "pin", "images": {
+                "474x": {"url": "https://i.pinimg.com/474x/aa/bb/111.jpg"}}},
+            {"type": "pin", "is_video": True, "images": {
+                "736x": {"url": "https://i.pinimg.com/736x/cc/dd/222.jpg"}}},
+            {"type": "pin", "images": {
+                "orig": {"url": "https://i.pinimg.com/originals/ee/ff/333.png"}}},
+            {"type": "story", "images": {
+                "736x": {"url": "https://i.pinimg.com/736x/gg/hh/444.jpg"}}},
+            {"type": "pin", "images": {
+                "736x": {"url": "https://example.com/555.jpg"}}},
+            {"type": "pin", "images": {
+                "736x": {"url": "https://i.pinimg.com/736x/ii/jj/666.webp"}}},
+            {"type": "pin", "images": {
+                "736x": {"url": "https://i.pinimg.com/736x/kk/ll/777.jpg"}}},
+            {"type": "pin", "images": {
+                "736x": {"url": "https://i.pinimg.com/736x/mm/nn/888.jpg"}}},
+        ]
+        self.assertEqual(
+            bot.pinterest_image_urls(pins, limit=3),
+            ["https://i.pinimg.com/736x/aa/bb/111.jpg",
+             "https://i.pinimg.com/originals/ee/ff/333.png",
+             "https://i.pinimg.com/736x/kk/ll/777.jpg"],
+        )
+
+    def test_character_item_builds_single_character_pinterest_album(self):
         now = datetime(2026, 12, 24, 8, 0, tzinfo=ZoneInfo("Asia/Tehran"))
         key = "char:2026-12-24"
-        count = min(bot.CHARACTERS_PER_DAY, len(bot.CHARACTERS))
-        start = (now.date().toordinal() * count) % len(bot.CHARACTERS)
-        names = [bot.CHARACTERS[(start + i) % len(bot.CHARACTERS)][1]
-                 for i in range(count)]
-        images = [("https://img.example/%d.png" % i, "https://anilist.co/character/%d" % i)
-                  for i in range(1, count + 1)]
+        _, fa_name, en_name, _, _ = bot.CHARACTERS[
+            now.date().toordinal() % len(bot.CHARACTERS)]
+        photos = ["https://i.pinimg.com/736x/%d.jpg" % i
+                  for i in range(bot.CHARACTERS_PER_DAY)]
         with mock.patch.object(bot, "CHANNEL", "@op_test"), \
                 mock.patch.object(bot, "CHANNEL_USERNAME", ""), \
-                mock.patch.object(bot, "ani_character_image", side_effect=images):
+                mock.patch.object(bot, "pinterest_images",
+                                  return_value=photos) as pinterest, \
+                mock.patch.object(bot, "ani_character_image") as anilist:
             item = bot.character_item(now, set())
             self.assertIsNotNone(item)
+            pinterest.assert_called_once_with(
+                "one piece " + en_name, limit=bot.CHARACTERS_PER_DAY)
+            anilist.assert_not_called()
             self.assertEqual(item["keys"], [key])
-            self.assertEqual(len(item["photos"]), count)
-            self.assertEqual(item["image"], "https://img.example/1.png")
+            self.assertEqual(len(item["photos"]), bot.CHARACTERS_PER_DAY)
+            self.assertEqual(item["image"], photos[0])
             self.assertLessEqual(len(item["text"]), bot.TG_LIMIT_CAPTION)
             self.assertIn("🏴‍☠️", item["text"])
-            self.assertIn("شخصیت‌های امروز", item["text"])
-            for name in names:
-                self.assertIn(bot.character_hashtag(name), item["text"])
+            self.assertIn("شخصیت امروز", item["text"])
+            self.assertIn(fa_name, item["text"])
+            self.assertIn(en_name, item["text"])
+            self.assertIn(bot.character_hashtag(fa_name), item["text"])
             self.assertIn("@op_test", item["text"])
             self.assertIsNone(bot.character_item(now, {key}))
 
-    def test_character_item_returns_none_when_image_fails(self):
+    def test_character_item_falls_back_to_anilist_without_pinterest(self):
         now = datetime(2026, 12, 24, 8, 0, tzinfo=ZoneInfo("Asia/Tehran"))
-        with mock.patch.object(bot, "ani_character_image", return_value=(None, None)):
+        with mock.patch.object(bot, "CHANNEL", "@op_test"), \
+                mock.patch.object(bot, "CHANNEL_USERNAME", ""), \
+                mock.patch.object(bot, "pinterest_images", return_value=[]), \
+                mock.patch.object(bot, "ani_character_image",
+                                  return_value=("https://img.example/fallback.png",
+                                                "https://anilist.co/character/40")):
+            item = bot.character_item(now, set())
+            self.assertIsNotNone(item)
+            self.assertEqual(item["photos"], ["https://img.example/fallback.png"])
+            self.assertEqual(item["image"], "https://img.example/fallback.png")
+
+    def test_character_item_returns_none_when_all_image_sources_fail(self):
+        now = datetime(2026, 12, 24, 8, 0, tzinfo=ZoneInfo("Asia/Tehran"))
+        with mock.patch.object(bot, "pinterest_images", return_value=[]), \
+                mock.patch.object(bot, "ani_character_image", return_value=(None, None)):
             self.assertIsNone(bot.character_item(now, set()))
 
 

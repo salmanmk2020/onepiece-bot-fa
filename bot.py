@@ -6,7 +6,7 @@ import re
 import time
 from datetime import datetime
 from difflib import SequenceMatcher
-from urllib.parse import parse_qs, urljoin, urlparse
+from urllib.parse import parse_qs, quote as url_quote, urljoin, urlparse
 from zoneinfo import ZoneInfo
 
 import feedparser
@@ -40,6 +40,9 @@ TG_LIMIT_TEXT = 4096
 GEMINI_FAILED = False
 
 HEADERS = {"User-Agent": "Mozilla/5.0 (compatible; OnePieceNewsBot/1.0)"}
+PINTEREST_UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+                "AppleWebKit/537.36 (KHTML, like Gecko) "
+                "Chrome/124.0 Safari/537.36")
 
 BING = "https://www.bing.com/news/search?format=rss&setlang=en-US&q="
 GN = "https://news.google.com/rss/search?hl=en-US&gl=US&ceid=US:en&q="
@@ -565,30 +568,127 @@ def character_hashtag(name):
     return "#" + tag
 
 
+def pinterest_image_urls(pins, limit=6):
+    """استخراج لینک عکس‌های مناسب از نتایج جستجوی پینترست"""
+    if limit <= 0:
+        return []
+    urls = []
+    seen = set()
+    for pin in pins or []:
+        if not isinstance(pin, dict):
+            continue
+        if pin.get("is_video") or pin.get("type") not in (None, "pin"):
+            continue
+        images = pin.get("images") or {}
+        url = None
+        for size in ("736x", "orig", "474x"):
+            item = images.get(size)
+            if not isinstance(item, dict):
+                continue
+            candidate = clean_image_url(item.get("url"))
+            if not candidate or not candidate.startswith("https://i.pinimg.com/"):
+                continue
+            if urlparse(candidate).path.lower().endswith((".jpg", ".jpeg", ".png")):
+                url = candidate
+                break
+        if not url:
+            continue
+        stem = urlparse(url).path.rsplit("/", 1)[-1].split(".")[0]
+        if stem in seen:
+            continue
+        seen.add(stem)
+        urls.append(url)
+        if len(urls) >= limit:
+            break
+    return urls
+
+
+def pinterest_images(query, limit=6):
+    """جستجوی پینترست و برگرداندن لینک مستقیم عکس‌ها"""
+    if not query:
+        return []
+    source_url = "/search/pins/?q=" + url_quote(query, safe="")
+    options = {
+        "article": "",
+        "appliedProductFilters": "---",
+        "query": query,
+        "scope": "pins",
+        "auto_correction_disabled": "",
+        "top_pin_id": "",
+        "filters": "",
+        "page_size": 25,
+    }
+    payload = {"options": options, "context": {}}
+    api_headers = {
+        "Accept": "application/json, text/javascript, */*, q=0.01",
+        "X-Requested-With": "XMLHttpRequest",
+        "X-Pinterest-AppState": "active",
+        "X-Pinterest-PWS-Handler": "www/search/[scope].js",
+        "Referer": "https://www.pinterest.com" + source_url,
+    }
+    for attempt in range(2):
+        session = requests.Session()
+        session.headers.update({
+            "User-Agent": PINTEREST_UA,
+            "Accept-Language": "en-US,en;q=0.9",
+        })
+        try:
+            home = session.get("https://www.pinterest.com/", timeout=20)
+            if not home.ok:
+                print("PINTEREST HOME HTTP", home.status_code)
+                continue
+            headers = dict(api_headers)
+            csrf = session.cookies.get("csrftoken")
+            if csrf:
+                headers["X-CSRFToken"] = csrf
+            r = session.get(
+                "https://www.pinterest.com/resource/BaseSearchResource/get/",
+                params={
+                    "source_url": source_url,
+                    "data": json.dumps(payload, separators=(",", ":")),
+                },
+                headers=headers,
+                timeout=20,
+            )
+            if not r.ok:
+                print("PINTEREST API HTTP", r.status_code)
+                continue
+            data = r.json()
+            results = (((data.get("resource_response") or {}).get("data") or {})
+                       .get("results") or [])
+            photos = pinterest_image_urls(results, limit)
+            print("PINTEREST", len(photos), "عکس برای", query)
+            return photos
+        except Exception as ex:
+            print("PINTEREST ERROR", str(ex)[:150])
+        finally:
+            session.close()
+    return []
+
+
 def character_item(now, seen):
-    """هر روز چند شخصیت با عکس و کپشن کوتاه فارسی"""
+    """هر روز یک شخصیت با آلبوم عکس‌های پینترست و کپشن کوتاه فارسی"""
     key = "char:%s" % now.strftime("%Y-%m-%d")
     if key in seen:
         return None
-    count = min(CHARACTERS_PER_DAY, len(CHARACTERS))
-    start = (now.date().toordinal() * count) % len(CHARACTERS)
-    chosen = [CHARACTERS[(start + i) % len(CHARACTERS)] for i in range(count)]
-    picked = []
-    for char_id, fa_name, en_name, role, quote in chosen:
-        img, site = ani_character_image(char_id)
-        if img:
-            picked.append((fa_name, role, img))
-    if not picked:
+    char_id, fa_name, en_name, role, quote = CHARACTERS[
+        now.date().toordinal() % len(CHARACTERS)]
+    photos = pinterest_images("one piece " + en_name, limit=CHARACTERS_PER_DAY)
+    if not photos:
+        fallback, _ = ani_character_image(char_id)
+        if fallback:
+            photos = [fallback]
+    if not photos:
         return None
-    lines = ["🏴‍☠️ <b>شخصیت‌های امروز وان‌پیس</b>", ""]
-    tags = []
-    for fa_name, role, _ in picked:
-        lines.append("• <b>" + esc(fa_name) + "</b> — " + esc(role))
-        tags.append(character_hashtag(fa_name))
-    text = ("\n".join(lines)
-            + post_footer(" ".join(tags) + " #OnePiece #وان‌پیس"))
-    return {"text": text, "prio": 1, "image": picked[0][2],
-            "photos": [p[2] for p in picked], "keys": [key]}
+    text = (
+        "🏴‍☠️ <b>شخصیت امروز وان‌پیس</b>\n\n"
+        "<b>" + esc(fa_name) + "</b> · <i>" + esc(en_name) + "</i>\n\n"
+        "<blockquote>" + esc(role) + "\n"
+        "💬 «" + esc(quote) + "»</blockquote>"
+        + post_footer(character_hashtag(fa_name) + " #OnePiece #وان‌پیس")
+    )
+    return {"text": text, "prio": 1, "image": photos[0],
+            "photos": photos[:10], "keys": [key]}
 
 
 def telegram_api(method, payload, attempts=3):
